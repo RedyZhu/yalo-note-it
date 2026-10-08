@@ -2,9 +2,49 @@
 
 ## Source formats
 
-Codex Desktop preserves verified visible rollout records byte-for-byte as `session.jsonl`.
+New `session.jsonl` archives start with an `archive_meta` line (`schema_version: 2`)
+recording source, source start time, cutoff ID/hash and fallback reason. Existing
+headerless rollout archives remain valid; a subsequent archive atomically replaces
+them. Established session directories are reused even if API and rollout branch
+metadata expose different start months.
 
-## Codex Desktop
+## Primary: local App Server
+
+The script launches `codex app-server --stdio`, initializes local JSON-RPC,
+calls `thread/read` with `includeTurns: true`, then closes its own child process.
+It never calls thread/start, thread/resume or turn/start. No model inference or
+conversation upload is requested. The desktop `read_thread` tool is not used.
+Verified on Windows with Codex `0.158.0-alpha.2.1`: one command's
+`aggregatedOutput` contained 108,135 characters without client clipping.
+
+Each selected item becomes an `app_server_item` row with `thread_id`, `turn_id`,
+`turn_started_at` (possibly null) and the unmodified native item in `payload`.
+Serialization is deterministic, not byte preservation of rollout. Supported:
+user/agent messages, command output, file diffs, MCP results, web-search results
+and plan text. Reasoning and context-compaction items are excluded. Unknown types,
+explicit truncation or missing required output make the primary unavailable.
+
+`probe` returns an opaque `api:` cutoff carrying thread/turn/item IDs, plus SHA-256
+over thread ID, turn ID and exact user text. `check` and `archive` stop at that
+item, excluding later execution and path-confirmation messages. Identity or text
+changes fail without fallback. API unavailable/unsupported in `--source auto`
+falls back to the verified rollout reader only if the cutoff maps uniquely to
+the same turn and exact text. API and rollout user IDs need not match. A rollout
+probe stays pinned to rollout thereafter. The final header records the immediate
+API failure or that the cutoff was pinned at probe time. No partial-source splicing.
+
+`--source app-server` disables fallback; `--source rollout` explicitly uses backup.
+Both failing preserves the prior archive. Attachment and destination failures do
+not trigger a retry with a potentially less complete source.
+
+Executable discovery uses `YALO_CODEX_BIN` (absolute file), PATH, then a unique
+Windows desktop executable under LOCALAPPDATA/OpenAI/Codex/bin. No version is
+guessed by modification time. A 30-second RPC deadline bounds hangs. The child
+uses stdin/stdout without a network listener and is closed after each read.
+
+Official interface: https://learn.chatgpt.com/docs/app-server
+
+## Backup: Codex Desktop rollout
 
 Observed locally on 2026-09-10, Codex Desktop rollout `cli_version=0.153.4`.
 This is a strict adapter for an internal format, not a claim of a stable Codex API.
@@ -26,7 +66,7 @@ Scan retained visible messages and tool outputs, not tool input code, for explic
 
 Original records are never edited. An asset can be found from its original basename; a differing-content basename collision uses `stem-record_id.ext`. If that also collides, fail. Identical content at a name reuses the existing copy. Changed/missing source assets fail before replacing the archive. A failed run can leave an empty Session directory but cannot replace the prior successful JSONL; newly created asset files are removed on handled failures. A process kill can leave an explicit lock and partial ancillary files, which require inspection before retrying.
 
-This is reference recognition, not semantic recovery: unrecognized attachment encodings require adapter support. No network retrieval or tool replay. No source mutation, redaction, summaries, additional metadata or archive timestamps.
+This is reference recognition, not semantic recovery: unrecognized attachment encodings require adapter support. No network retrieval or tool replay. No source mutation, redaction, summaries or invented item timestamps. The v2 archive header adds provenance, not semantic interpretation. API attachment inspection uses user images/text, agent/plan text, command output, web results and supported MCP text/image/structured results; it does not scan command inputs or file diffs as attachment declarations.
 
 ## Invocation
 

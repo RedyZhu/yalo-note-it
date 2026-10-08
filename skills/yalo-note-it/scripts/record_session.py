@@ -1,4 +1,4 @@
-"""Local, byte-preserving Codex session archive. Python standard library only."""
+"""Local Codex archive: App Server first, verified rollout fallback."""
 import argparse
 from dataclasses import dataclass
 import hashlib
@@ -12,6 +12,7 @@ import tempfile
 import uuid
 
 from codex_format import ArchiveError, is_trigger, keep_record, timestamp, user_text
+import app_server
 
 
 ARCHIVE_FOLDER_NAME = 'YaloNote'
@@ -261,6 +262,65 @@ def prepare(source, message_id, expected_hash, confirmed=False):
     return selected, rows[0][1]['timestamp']
 
 
+def collect(session_id, home, message_id=None, expected_hash=None, confirmed=False,
+            source_mode='auto'):
+    """Choose one whole source; never splice or silently switch cutoff messages."""
+    reason = None
+    api_cutoff = bool(message_id and message_id.startswith('api:'))
+    if api_cutoff:
+        app_server.decode_cutoff(message_id, session_id)
+    legacy_cutoff = bool(message_id and not api_cutoff)
+    if source_mode != 'rollout' and not legacy_cutoff:
+        try:
+            thread = app_server.read_thread(session_id, home)
+            selected, started, request = app_server.select(
+                thread, session_id, message_id, expected_hash, confirmed)
+            return selected, started, request, {
+                'source': 'app-server', 'method': 'thread/read', 'fallback_reason': None}
+        except app_server.APIUnavailable as exc:
+            if source_mode == 'app-server':
+                raise
+            reason = str(exc)
+    elif source_mode == 'app-server':
+        raise ArchiveError('Rollout cutoff cannot be used with --source app-server; probe again')
+    else:
+        reason = ('Explicit --source rollout' if source_mode == 'rollout'
+                  else 'Cutoff pinned to rollout by an earlier probe')
+    try:
+        source = locate_source(session_id, home)
+        resolved_id, resolved_hash = message_id, expected_hash
+        if api_cutoff:
+            turn_id, _ = app_server.decode_cutoff(message_id, session_id)
+            matches = []
+            for raw, row in read_records(source):
+                p = row.get('payload', {})
+                if p.get('internal_chat_message_metadata_passthrough', {}).get('turn_id') != turn_id:
+                    continue
+                text = user_text(row)
+                if text is not None and app_server.fingerprint(session_id, turn_id, text) == expected_hash:
+                    matches.append((p['id'], digest(raw)))
+            if len(matches) != 1:
+                raise ArchiveError('API cutoff cannot be uniquely verified in rollout history')
+            resolved_id, resolved_hash = matches[0]
+        request = probe(source, resolved_id)
+        if message_id:
+            if resolved_hash is None and not api_cutoff:
+                resolved_hash = request['sha256']
+            selected, started = prepare(source, resolved_id, resolved_hash, confirmed)
+        else:
+            # Probe may inspect non-trigger input, but still validates the visible prefix.
+            rows = read_records(source, request['message_id'])
+            selected = [(raw, row) for raw, row in rows if keep_record(row)]
+            started = rows[0][1]['timestamp']
+        if api_cutoff:
+            request = dict(request, message_id=message_id, sha256=expected_hash,
+                           resolved_message_id=resolved_id)
+        return selected, started, request, {
+            'source': 'rollout', 'fallback_reason': reason, 'source_path': str(source)}
+    except ArchiveError as exc:
+        raise ArchiveError(f'Rollout unavailable ({exc}); primary source: {reason}') from exc
+
+
 def config_path():
     return Path.home() / '.ai-native-brand' / 'archive-config.json'
 
@@ -354,10 +414,16 @@ def configure(base, migrate_existing=None):
     return root
 
 
-def commit_archive(root, session_id, started, selected, asset_plan):
+def commit_archive(root, session_id, started, selected, asset_plan, metadata=None):
     check_writable(root)
     date = timestamp(started)
-    target = root / 'sessions' / 'codex' / f'{date.year:04}-{date.month:02}' / session_id
+    base = root / 'sessions' / 'codex'
+    existing = [p for p in base.glob('*/' + session_id) if p.is_dir()]
+    if len(existing) > 1:
+        raise ArchiveError('Multiple archive directories for this session; cannot choose one')
+    # API and legacy branch metadata can expose different start dates. Reuse the
+    # established archive location rather than creating a second copy on fallback.
+    target = existing[0] if existing else base / f'{date.year:04}-{date.month:02}' / session_id
     target.mkdir(parents=True, exist_ok=True)
     lock = target / '.archive.lock'
     try:
@@ -369,7 +435,8 @@ def commit_archive(root, session_id, started, selected, asset_plan):
         os.close(lock_fd)
         from session_assets import copy_assets
         copy_assets(target, asset_plan, created)
-        data = b''.join(raw for raw, _ in selected)
+        header = app_server.encode(metadata) + b'\n' if metadata is not None else b''
+        data = header + b''.join(raw for raw, _ in selected)
         for line in data.splitlines():
             json.loads(line.decode('utf-8'))
         output = target / 'session.jsonl'
@@ -398,11 +465,14 @@ def main():
     migration.add_argument('--keep-existing', action='store_true')
     inspect = sub.add_parser('probe')
     inspect.add_argument('--message-id')
+    inspect.add_argument('--sha256', help='Required when inspecting an existing API cutoff')
+    inspect.add_argument('--source', choices=('auto', 'app-server', 'rollout'), default='auto')
     for verb in ('check', 'archive'):
         p = sub.add_parser(verb)
         p.add_argument('--message-id', required=True)
         p.add_argument('--sha256', required=True)
         p.add_argument('--confirmed', action='store_true', help='Only after explicit user archive confirmation')
+        p.add_argument('--source', choices=('auto', 'app-server', 'rollout'), default='auto')
     args = parser.parse_args()
     try:
         if args.command == 'status':
@@ -413,19 +483,24 @@ def main():
             result = {'archive_root': str(configure(args.root, choice))}
         else:
             sid = current_id()
-            source = locate_source(sid, codex_home())
+            selected, started, request, provenance = collect(
+                sid, codex_home(), args.message_id, args.sha256,
+                getattr(args, 'confirmed', False), args.source)
             if args.command == 'probe':
-                result = {'session_id': sid, 'source': str(source), **probe(source, args.message_id)}
+                result = {'session_id': sid, **provenance, **request}
             else:
-                selected, started = prepare(source, args.message_id, args.sha256, args.confirmed)
                 from session_assets import plan_assets
                 assets = plan_assets(selected, codex_home())
-                result = {'session_id': sid, 'records': len(selected), 'assets': len(assets), 'cutoff': args.message_id}
+                result = {'session_id': sid, 'records': len(selected), 'assets': len(assets),
+                          'cutoff': args.message_id, **provenance}
                 if args.command == 'archive':
                     root = load_config()
                     if root is None:
                         raise ArchiveError('Archive not configured; ask user to confirm destination first')
-                    result['archive'] = str(commit_archive(root, sid, started, selected, assets))
+                    metadata = {'type': 'archive_meta', 'schema_version': 2, 'session_id': sid,
+                                'started_at': started, 'cutoff': args.message_id,
+                                'cutoff_sha256': args.sha256, **provenance}
+                    result['archive'] = str(commit_archive(root, sid, started, selected, assets, metadata))
                 else:
                     result['read_only'] = True
         print(json.dumps(result, ensure_ascii=True))

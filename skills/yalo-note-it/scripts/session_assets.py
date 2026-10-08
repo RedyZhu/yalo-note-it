@@ -90,12 +90,47 @@ def file_hash(path):
         return hashlib.file_digest(handle, 'sha256').hexdigest()
 
 
+def api_blocks(item):
+    """Inspect visible output/attachment fields only, never commands or diffs."""
+    kind = item['type']
+    if kind == 'userMessage':
+        for block in item['content']:
+            if block['type'] == 'text':
+                yield {'type': 'input_text', 'text': block['text']}
+            elif block['type'] in {'image', 'localImage'}:
+                yield {'type': 'input_image', 'image_url': block.get('url', block.get('path'))}
+    elif kind == 'agentMessage':
+        yield {'type': 'output_text', 'text': item['text']}
+    elif kind == 'commandExecution':
+        yield {'type': 'output_text', 'text': item['aggregatedOutput']}
+    elif kind == 'plan':
+        yield {'type': 'output_text', 'text': item['text']}
+    elif kind == 'webSearch':
+        yield {'type': 'output_text', 'text': json.dumps(item['results'])}
+    elif kind == 'mcpToolCall' and item.get('result') is not None:
+        result = item['result']
+        if not isinstance(result, dict):
+            raise ArchiveError('Unsupported MCP result for attachment inspection')
+        for block in result.get('content', []):
+            if block.get('type') == 'text':
+                yield {'type': 'output_text', 'text': block['text']}
+            elif block.get('type') == 'image' and isinstance(block.get('data'), str):
+                # Embedded image bytes remain in the native item.
+                continue
+            else:
+                raise ArchiveError('Unsupported MCP attachment encoding')
+        if result.get('structuredContent') is not None:
+            yield {'type': 'output_text', 'text': json.dumps(result['structuredContent'])}
+
+
 def plan_assets(selected, home):
     roots = temporary_roots(home)
     assets = {}
     for _, row in selected:
         p = row['payload']
-        if p.get('type') == 'message':
+        if row.get('type') == 'app_server_item':
+            blocks = api_blocks(p)
+        elif p.get('type') == 'message':
             blocks = p['content']
         elif p.get('type') == 'custom_tool_call_output':
             blocks = p['output']

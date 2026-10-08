@@ -15,21 +15,27 @@ description: 'Yalo note it：在 Codex 中用“Yalo note it”或兼容中文�
 
 ## 来源路由
 
-- 当前环境是 Codex：按下方“Codex 执行”保存原生 Session JSONL。
+- 当前环境是 Codex：优先使用本地 App Server `thread/read`；不可用时按下方流程回退到原生 rollout。输出均为 JSONL，格式明确区分来源。
 - 用户提供 Web 插件导出的 Raw Record 时，把它视为该 Chat 的原始来源；除非用户另行要求，不把项目文件或其他 Chat 混入记录。
 
 ## Codex 执行
 
 脚本在本 Skill 的 `scripts/record_session.py`。使用实际绝对路径调用，Python 3.11+，无第三方运行依赖。命令参数按当前 shell 正确引用，不执行用户文本，不通过拼接用户消息构造 shell 代码。
 
-1. 运行 `probe`，只读定位当前 Session 与最近一条可见用户消息。确认返回 `text` 就是本次口令或明确归档确认；不匹配则停止，不挑选历史口令替代当前请求。记录返回的 `message_id` 和 `sha256` 作为此次截止点。
+默认 `--source auto`：脚本通过本机 Codex 的 `app-server --stdio` 调用 `initialize`、`thread/read(includeTurns=true)`，完成后关闭辅助进程。不会启动/恢复 AI 回合、生成模型回答或上传会话。不要用桌面内置 `read_thread` 工具代替，它有单项输出长度限制。
+
+找不到 Codex 时可通过 `YALO_CODEX_BIN` 指定明确的可执行程序绝对路径。API 不可用或记录不支持时，脚本自动尝试原文件方案；返回的 `source` 与 `fallback_reason` 用于说明实际来源。不要为获得成功而忽略错误或手动拼接两套来源。可使用 `--source app-server` 或 `--source rollout` 单独排查。
+
+1. 运行 `probe`，只读定位当前 Session 与最近一条可见用户消息。确认返回 `text` 就是本次口令或明确归档确认；不匹配则停止，不挑选历史口令替代当前请求。原样保存返回的 `message_id` 和 `sha256` 作为此次截止点；`message_id` 可能是 `api:` 开头的跨来源锚点，不要拆改或替换。
 2. 运行 `check --message-id ID --sha256 HASH`，校验当前来源与附件，无归档副作用。仅对于 `$` 入口经用户明确确认的请求添加 `--confirmed`；它不能用于绕过固定口令。首次配置等待后仍使用原截止点，不重新选最近消息。
 3. 运行 `status`。未配置时，按下节请求用户输入明确的绝对本地路径；已配置直接继续。路径失效时报错，不提供或回退到默认路径。
 4. 首次路径明确确认后执行 `configure --root ABSOLUTE_BASE_PATH --user-confirmed`。脚本在该路径下创建固定的 `YaloNote` 子目录，验证写入权限并原子保存实际归档根目录。
 5. 用户主动更改路径时，先询问“是否把原有内容全部迁移到新路径？”。确认迁移后执行 `configure --root ABSOLUTE_BASE_PATH --user-confirmed --migrate-existing`；选择保留旧内容时执行同一命令并添加 `--keep-existing`。未取得明确选择时不得切换配置。迁移成功后删除旧归档目录；选择保留时旧目录不变。
-6. 执行 `archive --message-id ID --sha256 HASH`，必要时沿用第 2 步的 `--confirmed`。成功后简短回复“当前会话已归档”并给出返回文件链接；失败说明具体原因，不声称已成功或完整保存。
+6. 执行 `archive --message-id ID --sha256 HASH`，必要时沿用第 2 步的 `--confirmed`。成功后简短回复“当前会话已归档”并给出返回文件链接；如果使用备用来源，简述切换原因。失败说明具体原因，不声称已成功或完整保存。
 
 脚本从 `CODEX_SESSION_ID` / `CODEX_THREAD_ID` 取得身份，两者冲突、缺失或 metadata 校验失败均停止。多个候选文件优先按 `history_base` 的 ordinal 与字节边界唯一重建当前分支。没有 `history_base` 时，仅允许一种窄回退：某个旧候选只含未获响应的用户消息，且这些消息与唯一完整候选开头逐条一致（忽略行尾换行差异），完整候选还必须有后续记录；这用于识别断网提交后原样重提留下的残缺文件。内容冲突、完整候选并列、真实分支或仍有无关候选时停止。禁止按修改时间、文件大小或名称猜当前 Session。`probe` 没有看到当前消息时可再读一次；仍未落盘就明确报告，不能缩短截止点。
+
+API 返回 thread ID 必须与当前身份一致；API 截止点以 thread、turn 和完整用户文本指纹核验。中途切换备用来源时，只有在同一 turn 内找到唯一匹配文本才可继续，不能改用最近口令。备用 probe 返回的原始截止点固定使用备用来源。
 
 归档请求之后的执行回合不进入本次档案。首次配置时保留原始 `message_id` / `sha256`，后续路径确认不是新的截止点。上下文丢失导致无法确认原请求时停止并说明原因。
 
@@ -59,7 +65,9 @@ Yalo note it 尚未配置。
 
 用户提供 `<base-path>` 后，新配置的实际 `<archive-root>` 固定为 `<base-path>/YaloNote`。Codex 输出为 `<archive-root>/sessions/codex/<YYYY-MM>/<session-id>/session.jsonl`；年月取来源 Session 开始时间，不重新生成时间。不存在默认路径。已有配置继续使用其记录的绝对路径。重复调用更新同一文件；失败不得冒充成功。
 
-适配的是已实测的 Codex 桌面 rollout 结构。`session_meta` 只用于身份校验，因其内嵌基础指令，整行不保存。所有保留行的字节、字段、顺序、时间原样保留。内部 `user` 消息按 provenance 排除；未知或混合来源、未知可见性、未知记录类型均显式失败，不语义猜测。
+新档案首行是格式版本 2 的 `archive_meta`，记录实际来源、截止点与备用原因，不包含基础指令。API 记录保存为 `app_server_item`，`payload` 原样保留 API 原生对象；只保留可见消息和受支持的工具记录，排除 reasoning、压缩事件及 thread 配置。正文和输出不截短，不补造逐条时间。
+
+备用方案适配已实测的 Codex 桌面 rollout 结构。`session_meta` 只用于身份校验，因其内嵌基础指令，整行不保存；其余保留行的字节、字段、顺序、时间原样保留。内部 `user` 消息按 provenance 排除；未知或混合来源、未知可见性、未知记录类型均显式失败，不语义猜测。API 对象与 rollout 行不得被宣称为逐字节等价。已有归档目录在切换来源后继续使用。
 
 Codex 端不重复复制内嵌图片；普通项目文件保留原引用；可识别的本地临时附件复制到 `assets`，保留原名，内容冲突时追加来源记录 ID。Codex 端不生成 manifest、Markdown、摘要或索引。读取档案时可用原引用的文件名查找 `assets`；冲突时结合来源记录 ID。缺失临时附件时报错，保留原来源及上次档案，不声称完成。
 

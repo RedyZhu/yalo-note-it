@@ -6,9 +6,13 @@
 
 ## 当前状态
 
-早期版本，已在 Windows、Python 3.14 和 Codex Desktop rollout `0.153.4` 上验证单文件会话。运行代码只依赖 Python 3.11+ 标准库。
+早期版本。Codex 归档优先调用本机 `codex app-server` 的 `thread/read`，原有 rollout 文件解析作为备用。运行代码只依赖 Python 3.11+ 标准库；主方案另需本机 Codex 可执行程序。
 
-**编辑历史消息后产生的多文件分支，暂不支持归档。** 真实会话可能通过 `history_base` 继承其他文件的部分历史。目前遇到多个候选来源会停止，不猜选最新文件，也不拼接未经验证的内容。这是下一步需要实现的能力。
+主方案通过标准输入／输出读取已保存会话，不启动或恢复 AI 回合，不调用模型生成，不使用桌面 `read_thread` 工具的 20,000 字符上限。已在 Windows、Codex `0.158.0-alpha.2.1` 上读取到单条 108,135 字符的命令输出。
+
+API 不可用、存在未知记录类型或明确缺失输出时，自动尝试原文件方案，并报告切换原因。备用方案支持经过 ordinal 和字节边界验证的 `history_base` 分支；歧义或无法核验时停止，不按修改时间猜测。身份不符、截止点内容改变、附件缺失或写入失败不会通过切换来源掩盖。
+
+脚本优先在 PATH 查找 Codex；Windows 还支持唯一的桌面安装路径。找不到或有多个候选时，可以设置 `YALO_CODEX_BIN` 为 Codex 可执行程序的绝对路径。排查时可在 `probe`、`check`、`archive` 后指定 `--source app-server`（仅主方案）或 `--source rollout`（仅备用）；默认是 `--source auto`。
 
 ## 安装
 
@@ -62,7 +66,9 @@ D:\MyData
   assets/          # 仅在需要复制临时附件时创建
 ```
 
-月份取来源会话的开始时间。同一会话重复归档，原子更新同一份 `session.jsonl`；写入失败保留上次成功档案。所有保留行的原始字节、时间与顺序不改写。
+首次归档月份取来源会话的开始时间；已有归档沿用原目录。同一会话重复归档，原子更新同一份 `session.jsonl`；写入失败保留上次成功档案。
+
+新档案首行是 `archive_meta`（格式版本 2），记录实际来源、截止点与备用原因。API 主方案随后保存 `app_server_item` 行，其 `payload` 保留 API 原生对象，正文和长输出不总结、不截短；它不伪装成原始 rollout，也不补造逐条时间。备用方案随后保存经过筛选的 rollout 原始行，原字节不改写。旧档案仍可保留，只有再次归档时才更新为新格式。
 
 - 排除隐藏推理、系统/开发者指令、遥测和内部上下文；`session_meta` 因内嵌基础指令整行排除，仅用于来源校验。
 - 内嵌图片不重复复制，普通项目文件保留原引用，可识别的必要临时附件复制到 `assets`。
@@ -80,10 +86,12 @@ CI 配置为在 Windows 的 Python 3.11 和 3.14 上运行同一套测试。测�
 主要文件：
 
 - `skills/yalo-note-it/SKILL.md`：触发、首次配置和执行说明。
-- `skills/yalo-note-it/scripts/record_session.py`：身份定位、截止点、配置及安全写入。
+- `skills/yalo-note-it/scripts/record_session.py`：主备路由、身份定位、截止点、配置及安全写入。
+- `skills/yalo-note-it/scripts/app_server.py`：本地 JSON-RPC 读取与 API 记录筛选。
 - `skills/yalo-note-it/scripts/codex_format.py`：已验证格式的记录筛选。
 - `skills/yalo-note-it/scripts/session_assets.py`：本地临时附件识别及复制。
 - `tests/test_session_record.py`：行为测试。
+- `tests/test_app_server.py`：主备切换、长输出、截止点、附件和本地通信测试。
 - `browser-extension/yalo-note-it/`：独立的 ChatGPT/DeepSeek 浏览器扩展，可直接加载或打包。
 
 内部格式变化、历史分支与未知附件编码需要先验证再扩展适配，不应通过忽略未知记录让测试通过。详细兼容范围见 [格式说明](skills/yalo-note-it/references/format.md)。
