@@ -105,6 +105,9 @@ def api_blocks(item):
         yield {'type': 'output_text', 'text': item['aggregatedOutput']}
     elif kind == 'plan':
         yield {'type': 'output_text', 'text': item['text']}
+    elif kind == 'imageGeneration':
+        if item['status'] == 'completed' and item.get('savedPath') and not item.get('result'):
+            yield {'type': 'input_image', 'image_url': item['savedPath']}
     elif kind == 'webSearch':
         yield {'type': 'output_text', 'text': json.dumps(item['results'])}
     elif kind == 'mcpToolCall' and item.get('result') is not None:

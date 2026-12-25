@@ -215,6 +215,16 @@ def visible(item):
                 if block.get('type') == 'image' and isinstance(block.get('data'), str):
                     continue
                 raise APIUnavailable('Unsupported MCP attachment encoding')
+    elif kind == 'imageGeneration':
+        status = item.get('status')
+        if status not in ('completed', 'failed', 'cancelled', 'canceled'):
+            raise APIUnavailable('Unfinished or unknown image generation status')
+        for field in ('result', 'fileId', 'savedPath'):
+            if item.get(field) is not None and not isinstance(item[field], str):
+                raise APIUnavailable('Invalid image generation ' + field)
+        if status == 'completed' and not any(
+                (item.get(key) or '').strip() for key in ('result', 'fileId', 'savedPath')):
+            raise APIUnavailable('Generated image result missing')
     elif kind == 'webSearch':
         if not isinstance(item.get('action'), dict) or not isinstance(item.get('results'), list):
             raise APIUnavailable('Web search action/results missing from API history')

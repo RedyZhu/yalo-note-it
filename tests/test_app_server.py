@@ -52,6 +52,26 @@ def raw(row):
 
 
 class AppServerTests(unittest.TestCase):
+    def test_image_generation_archive(self):
+        path = self.home / 'generated_images' / 'sample.png'
+        path.parent.mkdir()
+        path.write_bytes(b'fixture')
+        image = dict(type='imageGeneration', id='img', status='completed',
+                     result='', fileId='file-1', savedPath=str(path))
+        self.thread['turns'][0]['items'].append(image)
+        selected, _, _ = api.select(self.thread, SID, self.request['message_id'], self.request['sha256'])
+        self.assertEqual(json.loads(selected[-2][0])['payload'], image)
+        self.assertEqual([a.source for a in plan_assets(selected, self.home)], [path])
+        path.unlink()
+        with self.assertRaises(ArchiveError):
+            plan_assets(selected, self.home)
+        for changes in [dict(result='YWJj'), dict(fileId='file-2'), dict(status='failed')]:
+            self.assertTrue(api.visible(dict(type='imageGeneration', id='x', status='completed') | changes))
+        for changes in [dict(status='inProgress'), dict(truncated=True), dict(result={}),
+                        dict(result='', fileId=None, savedPath=None)]:
+            with self.assertRaises(api.APIUnavailable):
+                api.visible(image | changes)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

@@ -21,7 +21,10 @@ Each selected item becomes an `app_server_item` row with `thread_id`, `turn_id`,
 `turn_started_at` (possibly null) and the unmodified native item in `payload`.
 Serialization is deterministic, not byte preservation of rollout. Supported:
 user/agent messages, command output, file diffs, MCP results, web-search results
-and plan text. Reasoning and context-compaction items are excluded. Unknown types,
+and plan text, plus terminal imageGeneration records. Inline results remain in JSONL.
+Without inline data, temporary savedPath files are copied to assets. A fileId alone
+preserves a reference only, not a standalone image. Failed and cancelled attempts
+retain their original status. Reasoning and context-compaction items are excluded. Unknown types,
 explicit truncation or missing required output make the primary unavailable.
 
 `probe` returns an opaque `api:` cutoff carrying thread/turn/item IDs, plus SHA-256
